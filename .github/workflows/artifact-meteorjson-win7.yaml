@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: MPL-2.0
+
+name: Build meteorjson wheel for Windows 7
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "trailofbits/meteorjson git tag, branch, or commit"
+        required: true
+        default: "v3.13.0"
+      interpreter:
+        description: "CPython version to build for; it must match the target Python minor version"
+        required: true
+        default: "3.12"
+
+env:
+  FORCE_COLOR: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  RUST_TOOLCHAIN: nightly-2026-08-01
+  RUST_TARGET: x86_64-win7-windows-msvc
+  RUSTUP_TERM_PROGRESS_WHEN: never
+
+jobs:
+  win7-x64:
+    name: meteorjson / Windows 7 x64 / Python ${{ inputs.interpreter }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    env:
+      CPYTHON_VERSION: ${{ inputs.interpreter }}
+      CFLAGS: "-O2"
+      LDFLAGS: "-Wl,--as-needed"
+      PYO3_USE_RAW_DYLIB: "0"
+      RUSTFLAGS: >-
+        -Z unstable-options
+        -C panic=immediate-abort
+        -Z mir-opt-level=4
+
+    steps:
+      - name: Check out meteorjson
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: trailofbits/meteorjson
+          ref: ${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Set up CPython
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          allow-prereleases: true
+          python-version: ${{ inputs.interpreter }}
+          architecture: x64
+
+      # The Win7 Tier 3 target has no prebuilt standard library or rustup target.
+      - name: Set up Rust nightly and standard-library sources
+        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Verify the Rust target
+        shell: pwsh
+        run: |
+          rustc --version --verbose
+          $cfg = @(rustc --print cfg --target $env:RUST_TARGET)
+          if ($cfg -notcontains 'target_vendor="win7"') {
+            throw "Rust target '$env:RUST_TARGET' is unavailable or is not the Win7 target."
+          }
+
+      - name: Verify the meteorjson version
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ inputs.version }}
+        run: |
+          $metadata = cargo metadata `
+            --format-version 1 `
+            --no-deps `
+            --locked `
+            --quiet | ConvertFrom-Json
+          $packages = @($metadata.packages | Where-Object name -eq "meteorjson")
+
+          if ($packages.Count -ne 1) {
+            throw "Expected exactly one meteorjson package, found $($packages.Count)."
+          }
+
+          $meteorjsonVersion = $packages[0].version
+          if ($env:SOURCE_REF -match '^v?(\d+\.\d+\.\d+)$' -and $meteorjsonVersion -ne $Matches[1]) {
+            throw "Ref '$env:SOURCE_REF' contains meteorjson $meteorjsonVersion."
+          }
+
+          Write-Host "Building meteorjson $meteorjsonVersion"
+          "METEORJSON_VERSION=$meteorjsonVersion" >> $env:GITHUB_ENV
+
+      - name: Prepare the official meteorjson build environment
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python.exe -m pip install --upgrade pip "maturin>=1,<2" wheel
+          python.exe -m pip install -r test\requirements.txt
+
+          $pythonLibDir = Join-Path $env:pythonLocation "libs"
+          $pythonAbi = $env:CPYTHON_VERSION.Replace(".", "")
+          $pythonImportLib = Join-Path $pythonLibDir "python$pythonAbi.lib"
+
+          if (-not (Test-Path -LiteralPath $pythonImportLib -PathType Leaf)) {
+            throw "CPython import library was not found at '$pythonImportLib'."
+          }
+
+          Write-Host "Using CPython import library: $pythonImportLib"
+          "LIB=$pythonLibDir;$env:LIB" >> $env:GITHUB_ENV
+
+          New-Item -ItemType Directory -Path .cargo -Force | Out-Null
+          Copy-Item -LiteralPath ci\config.toml -Destination .cargo\config.toml -Force
+
+      - name: Build the Windows 7 wheel
+        shell: pwsh
+        run: >-
+          maturin.exe build
+          --release
+          --strip
+          --features="avx512,no_panic,optimize"
+          --interpreter=$env:CPYTHON_VERSION
+          --target=$env:RUST_TARGET
+
+      - name: Verify the wheel ABI and install it
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $abi = "cp$($env:CPYTHON_VERSION.Replace('.', ''))"
+          $wheels = @(Get-ChildItem -LiteralPath target\wheels -Filter *.whl)
+
+          if ($wheels.Count -ne 1) {
+            throw "Expected exactly one wheel in target/wheels, found $($wheels.Count)."
+          }
+
+          $expectedSuffix = "-$abi-$abi-win_amd64.whl"
+          if (-not $wheels[0].Name.EndsWith($expectedSuffix)) {
+            throw "Expected a wheel ending in '$expectedSuffix', got '$($wheels[0].Name)'."
+          }
+
+          $wheels[0] | Format-Table Name,Length
+          python.exe -m pip install --force-reinstall --no-deps $wheels[0].FullName
+          python.exe -c "import os, meteorjson; print(meteorjson.__version__); print(meteorjson.dumps({'win7': True})); assert meteorjson.__version__ == os.environ['EXPECTED_METEORJSON_VERSION']"
+        env:
+          EXPECTED_METEORJSON_VERSION: ${{ env.METEORJSON_VERSION }}
+
+      - name: Run meteorjson tests
+        shell: pwsh
+        run: python.exe -m pytest -s -rxX -v test
+        env:
+          PYTHONMALLOC: debug
+
+      - name: Upload meteorjson wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meteorjson-${{ env.METEORJSON_VERSION }}-win7-x64-py${{ inputs.interpreter }}
+          path: target/wheels/*.whl
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
